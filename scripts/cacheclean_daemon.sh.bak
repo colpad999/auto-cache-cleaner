@@ -1,0 +1,344 @@
+#\!/system/bin/sh
+
+# Auto Cache Cleaner daemon
+# POSIX shell for Android /system/bin/sh.
+
+MODID="auto_cache_cleaner"
+MODDIR="$1"
+[ -n "$MODDIR" ] || MODDIR="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
+
+CONFIG_DIR="$MODDIR/config"
+SETTINGS_FILE="$CONFIG_DIR/settings.conf"
+WHITELIST_FILE="$CONFIG_DIR/whitelist.txt"
+BLACKLIST_FILE="$CONFIG_DIR/blacklist.txt"
+
+DATA_DIR="/data/adb/$MODID"
+RUN_DIR="$DATA_DIR/run"
+SEEN_DIR="$RUN_DIR/seen"
+PENDING_DIR="$RUN_DIR/pending"
+LOG_DIR="$DATA_DIR/logs"
+STATE_DIR="$DATA_DIR/state"
+LOG_FILE="$LOG_DIR/daemon.log"
+PID_FILE="$RUN_DIR/daemon.pid"
+TARGETS_FILE="$RUN_DIR/targets.list"
+STATS_FILE="$STATE_DIR/stats.conf"
+HISTORY_FILE="$STATE_DIR/history.log"
+
+CORE_DENY_PACKAGES="
+com.android.systemui
+com.android.providers.downloads
+com.android.providers.media.module
+com.google.android.gms
+com.android.gsf
+com.android.vending
+com.miui.home
+com.miui.securitycenter
+"
+
+mkdir -p "$SEEN_DIR" "$PENDING_DIR" "$LOG_DIR" "$STATE_DIR" 2>/dev/null
+chmod 0700 "$DATA_DIR" "$RUN_DIR" "$SEEN_DIR" "$PENDING_DIR" "$LOG_DIR" "$STATE_DIR" 2>/dev/null
+
+rotate_log() {
+  [ -f "$LOG_FILE" ] || return 0
+  size_bytes="$(wc -c < "$LOG_FILE" 2>/dev/null | tr -d ' ')"
+  case "$size_bytes" in
+    ''|*[\!0-9]*) size_bytes=0 ;;
+  esac
+  if [ "$size_bytes" -gt "$((LOG_MAX_KB * 1024))" ] && [ "$LOG_MAX_KB" -gt 0 ]; then
+    mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null
+  fi
+}
+
+log_msg() {
+  rotate_log
+  printf '[%s] INFO %s\n' "$(date '+%T' 2>/dev/null)" "$*" >> "$LOG_FILE"
+}
+
+log_error() {
+  rotate_log
+  printf '[%s] ERROR %s\n' "$(date '+%T' 2>/dev/null)" "$*" >> "$LOG_FILE"
+}
+
+as_uint() {
+  value="$1"
+  default="$2"
+  minimum="$3"
+  maximum="$4"
+  case "$value" in
+    ''|*[\!0-9]*) value="$default" ;;
+  esac
+  [ "$value" -lt "$minimum" ] && value="$minimum"
+  [ "$value" -gt "$maximum" ] && value="$maximum"
+  printf '%s' "$value"
+}
+
+conf_get() {
+  key="$1"
+  default="$2"
+  [ -r "$SETTINGS_FILE" ] || { printf '%s' "$default"; return 0; }
+  awk -F= -v wanted="$key" '
+    /^[ \t]*#/ || /^[ \t]*$/ { next }
+    {
+      name = $1
+      gsub(/^[ \t]+|[ \t]+$/, "", name)
+      if (name == wanted) {
+        val = substr($0, index($0, "=") + 1)
+        sub(/[ \t]*#.*/, "", val)
+        gsub(/\r$/, "", val)
+        gsub(/^[ \t]+|[ \t]+$/, "", val)
+        print val
+      }
+    }
+  ' "$SETTINGS_FILE" 2>/dev/null | tail -n 1
+}
+
+load_config() {
+  ENABLED="$(as_uint "$(conf_get enabled 1)" 1 0 1)"
+  MODE="$(conf_get mode whitelist)"
+  case "$MODE" in
+    whitelist|blacklist) ;;
+    *) MODE="whitelist" ;;
+  esac
+  TARGET_SCOPE="$(conf_get target_scope user)"
+  case "$TARGET_SCOPE" in
+    user|system|all) ;;
+    *) TARGET_SCOPE="user" ;;
+  esac
+  SCAN_INTERVAL="$(as_uint "$(conf_get scan_interval_seconds 5)" 5 3 300)"
+  CLEAN_DELAY="$(as_uint "$(conf_get clean_delay_seconds 15)" 0 0 3600)"
+  TARGET_REFRESH_SECONDS="$(as_uint "$(conf_get target_refresh_seconds 60)" 60 10 3600)"
+  INCLUDE_CODE_CACHE="$(as_uint "$(conf_get include_code_cache 1)" 1 0 1)"
+  INCLUDE_EXTERNAL_CACHE="$(as_uint "$(conf_get include_external_cache 1)" 1 0 1)"
+  LOG_MAX_KB="$(as_uint "$(conf_get log_max_kb 256)" 256 32 4096)"
+  MAX_HISTORY="$(as_uint "$(conf_get max_history 100)" 100 1 200)"
+}
+
+disabled_by_config() {
+  [ "$ENABLED" = "0" ] && return 0
+  [ -f "$CONFIG_DIR/disable" ] && return 0
+  [ -f "$DATA_DIR/disable" ] && return 0
+  return 1
+}
+
+valid_pkg() {
+  case "$1" in
+    ''|*[\!A-Za-z0-9_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.]*|*..*|.*|*.) return 1 ;;
+  esac
+  printf '%s' "$1" | awk '/^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/ { exit 0 } END { exit 1 }'
+}
+
+pkg_list_from_file() {
+  file="$1"
+  [ -r "$file" ] || return 0
+  awk '
+    {
+      sub(/\r$/, "")
+      sub(/[ \t]*#.*/, "")
+      gsub(/^[ \t]+|[ \t]+$/, "")
+      if ($0 ~ /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/) print $0
+    }
+  ' "$file" 2>/dev/null
+}
+
+pkg_in_file() {
+  file="$1"
+  pkg="$2"
+  [ -r "$file" ] || return 1
+  pkg_list_from_file "$file" | awk -v wanted="$pkg" '$0 == wanted { found=1 } END { exit(found ? 0 : 1) }'
+}
+
+pkg_is_core_denied() {
+  pkg="$1"
+  for denied in $CORE_DENY_PACKAGES; do
+    [ "$pkg" = "$denied" ] && return 0
+  done
+  return 1
+}
+
+normalize_pkg_file() {
+  file="$1"
+  tmp="$file.$$"
+  pkg_list_from_file "$file" | sort -u > "$tmp" 2>/dev/null || return 1
+  mv -f "$tmp" "$file" 2>/dev/null || return 1
+  chmod 0644 "$file" 2>/dev/null
+}
+
+ensure_core_blacklist() {
+  touch "$BLACKLIST_FILE" 2>/dev/null
+  for pkg in $CORE_DENY_PACKAGES; do
+    if \! pkg_in_file "$BLACKLIST_FILE" "$pkg"; then
+      printf '%s\n' "$pkg" >> "$BLACKLIST_FILE"
+    fi
+  done
+  normalize_pkg_file "$BLACKLIST_FILE" 2>/dev/null
+}
+
+set_pkg_file_state() {
+  file="$1"
+  pkg="$2"
+  enabled="$3"
+  valid_pkg "$pkg" || return 1
+  tmp="$file.$$"
+  pkg_list_from_file "$file" | awk -v remove="$pkg" '$0 \!= remove { print }' > "$tmp" 2>/dev/null
+  if [ "$enabled" = "1" ]; then
+    printf '%s\n' "$pkg" >> "$tmp"
+  fi
+  sort -u "$tmp" > "$file" 2>/dev/null || return 1
+  rm -f "$tmp" 2>/dev/null
+  chmod 0644 "$file" 2>/dev/null
+}
+
+list_installed_packages() {
+  scope="$1"
+  option=""
+  case "$scope" in
+    system) option="-s" ;;
+    all) option="" ;;
+    *) option="-3" ;;
+  esac
+  if command -v pm >/dev/null 2>&1; then
+    if [ -n "$option" ]; then
+      pm list packages "$option" 2>/dev/null
+    else
+      pm list packages 2>/dev/null
+    fi | sed 's/^package://'
+    return 0
+  fi
+  if command -v cmd >/dev/null 2>&1; then
+    if [ -n "$option" ]; then
+      cmd package list packages "$option" 2>/dev/null
+    else
+      cmd package list packages 2>/dev/null
+    fi | sed 's/^package://'
+    return 0
+  fi
+  return 0
+}
+
+refresh_targets() {
+  raw="$RUN_DIR/targets.raw.$$"
+  bl="$RUN_DIR/blacklist.$$"
+  out="$RUN_DIR/targets.out.$$"
+  case "$MODE" in
+    blacklist)
+      list_installed_packages "$TARGET_SCOPE" | awk '/^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/ {print}' | sort -u > "$raw"
+      ;;
+    *)
+      pkg_list_from_file "$WHITELIST_FILE" | sort -u > "$raw"
+      ;;
+  esac
+  pkg_list_from_file "$BLACKLIST_FILE" | sort -u > "$bl"
+  awk 'NR == FNR { denied[$0]=1; next } \!($0 in denied) { print }' "$bl" "$raw" > "$out" 2>/dev/null
+  mv -f "$out" "$TARGETS_FILE" 2>/dev/null
+  rm -f "$raw" "$bl" 2>/dev/null
+}
+
+target_exists() {
+  pkg="$1"
+  [ -r "$TARGETS_FILE" ] || return 1
+  awk -v wanted="$pkg" '$0 == wanted { found=1 } END { exit(found ? 0 : 1) }' "$TARGETS_FILE"
+}
+
+build_running_snapshot() {
+  tmp="$RUN_DIR/running.now.$$"
+  : > "$tmp"
+  for piddir in /proc/[0-9]*; do
+    pid="${piddir##*/}"
+    [ -r "$piddir/cmdline" ] || continue
+    cmdline="$(tr '\000' '\n' < "$piddir/cmdline" 2>/dev/null | sed -n '1p')"
+    case "$cmdline" in
+      *.*)
+        pkg="${cmdline%%:*}"
+        if valid_pkg "$pkg"; then
+          uid="$(awk '/^Uid:/ { print $2; exit }' "$piddir/status" 2>/dev/null)"
+          case "$uid" in
+            ''|*[\!0-9]*) uid=0 ;;
+          esac
+          printf '%s %s %s\n' "$pkg" "$uid" "$pid" >> "$tmp"
+        fi
+        ;;
+    esac
+  done
+  sort -u "$tmp" > "$RUNNING_NOW" 2>/dev/null
+  rm -f "$tmp" 2>/dev/null
+}
+
+pkg_running_from_snapshot() {
+  pkg="$1"
+  [ -r "$RUNNING_NOW" ] || return 1
+  awk -v wanted="$pkg" '$1 == wanted { found=1; exit } END { exit(found ? 0 : 1) }' "$RUNNING_NOW"
+}
+
+pkg_running_fresh() {
+  pkg="$1"
+  pkg_running_from_snapshot "$pkg" && return 0
+  if command -v pidof >/dev/null 2>/dev/null; then
+    pidof "$pkg" >/dev/null 2>/dev/null && return 0
+  fi
+  return 1
+}
+
+cache_paths_for_pkg() {
+  pkg="$1"
+  [ -z "$pkg" ] && return 0
+  for user_dir in /data/user/[0-9]*; do
+    [ -d "$user_dir/$pkg" ] || continue
+    [ -d "$user_dir/$pkg/cache" ] && printf '%s\n' "$user_dir/$pkg/cache"
+    [ "$INCLUDE_CODE_CACHE" = "1" ] && [ -d "$user_dir/$pkg/code_cache" ] && printf '%s\n' "$user_dir/$pkg/code_cache"
+  done
+  if [ -d "/data/data/$pkg" ]; then
+    [ -d "/data/data/$pkg/cache" ] && printf '%s\n' "/data/data/$pkg/cache"
+    [ "$INCLUDE_CODE_CACHE" = "1" ] && [ -d "/data/data/$pkg/code_cache" ] && printf '%s\n' "/data/data/$pkg/code_cache"
+  fi
+  if [ "$INCLUDE_EXTERNAL_CACHE" = "1" ]; then
+    for dir in /storage/emulated/[0-9]*/Android/data/"$pkg"/cache; do
+      [ -d "$dir" ] && printf '%s\n' "$dir"
+    done
+  fi
+}
+
+safe_cache_dir() {
+  dir="$1"
+  case "$dir" in
+    /data/user/[0-9]*/*/cache|/data/user/[0-9]*/*/code_cache|/data/data/*/cache|/data/data/*/code_cache|/storage/emulated/[0-9]*/Android/data/*/cache) ;;
+    *) return 1 ;;
+  esac
+  [ -d "$dir" ] || return 1
+  parent="$(dirname "$dir")"
+  pkg="$(basename "$parent")"
+  valid_pkg "$pkg" || return 1
+  return 0
+}
+
+dir_has_contents() {
+  dir="$1"
+  [ -d "$dir" ] || return 1
+  set -- "$dir"/* "$dir"/.[\!.]* "$dir"/..?*
+  for item in "$@"; do
+    [ -e "$item" ] && return 0
+  done
+  return 1
+}
+
+remove_dir_contents() {
+  dir="$1"
+  [ -d "$dir" ] || return 0
+  safe_cache_dir "$dir" || { log_error "refused unsafe path: $dir"; return 1; }
+  status=0
+  for item in "$dir"/* "$dir"/.[\!.]* "$dir"/..?*; do
+    [ -e "$item" ] || [ -L "$item" ] || continue
+    rm -rf -- "$item" 2>/dev/null || status=1
+  done
+  return "$status"
+}
+
+cleanup_dir_with_retries() {
+  dir="$1"
+  attempts=1
+  while [ "$attempts" -le 3 ]; do
+    remove_dir_contents "$dir"
+    result="$?"
+    if [ "$result" -eq 0 ] && \! dir_has_contents "$dir"; then
+      return 0
+    fi
+    if [ "$attempts" -eq 3" label

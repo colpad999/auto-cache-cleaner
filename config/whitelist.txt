@@ -1,0 +1,7 @@
+# One package name per line.
+# In default whitelist mode, only packages listed here are monitored.
+#
+# Examples:
+# com.instagram.android
+# com.zhiliaoapp.musically
+# com.whatsapp

@@ -1,0 +1,3 @@
+# Rename this file to "disable" to pause the daemon at boot.
+# Runtime alternative:
+#   su -c 'touch /data/adb/auto_cache_cleaner/disable'

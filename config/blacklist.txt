@@ -1,0 +1,11 @@
+# Packages here are never cleaned.
+# This file applies to both whitelist and blacklist mode.
+
+com.android.systemui
+com.android.providers.downloads
+com.android.providers.media.module
+com.google.android.gms
+com.google.android.gsf
+com.android.vending
+com.miui.home
+com.miui.securitycenter

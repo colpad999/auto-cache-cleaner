@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>Auto Cache Cleaner</title>
+    <link rel="stylesheet" href="/internal/insets.css">
+    <link rel="stylesheet" href="./styles.css">
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">By Colpad</p>
+          <h1>Auto Cache Cleaner</h1>
+          <p id="statusLine" class="status-line">Memuat status module...</p>
+        </div>
+        <div class="top-actions">
+          <button id="refreshBtn" class="tool-button" type="button" title="Refresh">Refresh</button>
+          <button id="restartBtn" class="tool-button quiet" type="button" title="Restart daemon">Restart</button>
+        </div>
+      </header>
+
+      <!-- BAGIAN 1: DASHBOARD -->
+      <div id="page-dashboard" class="page-section active">
+        <section class="status-grid" aria-label="Status">
+          <div class="metric">
+            <span class="metric-label">Daemon</span>
+            <strong id="daemonState">-</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Target aktif</span>
+            <strong id="targetCount">0</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Whitelist</span>
+            <strong id="whitelistCount">0</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Blacklist</span>
+            <strong id="blacklistCount">0</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Cleanup</span>
+            <strong id="cleanCount">0</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Total freed</span>
+            <strong id="totalFreed">0 MB</strong>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Last cleanup</span>
+            <strong id="lastCleanup">-</strong>
+          </div>
+        </section>
+
+        <section class="panel mode-panel">
+          <div class="panel-heading">
+            <div>
+              <h2>Mode</h2>
+              <p id="modeSummary">-</p>
+            </div>
+            <label class="switch-row">
+              <input id="enabledToggle" type="checkbox">
+              <span>Aktif</span>
+            </label>
+          </div>
+          <div class="mode-grid">
+            <button class="mode-button" type="button" data-preset="manual">
+              <span>Manual</span>
+              <small>Pilih aplikasi satu per satu</small>
+            </button>
+            <button class="mode-button" type="button" data-preset="user">
+              <span>Aplikasi User</span>
+              <small>Otomatis untuk aplikasi terinstall</small>
+            </button>
+            <button class="mode-button" type="button" data-preset="system">
+              <span>Aplikasi Sistem</span>
+              <small>Otomatis dengan proteksi bawaan</small>
+            </button>
+            <button class="mode-button" type="button" data-preset="all">
+              <span>Semua Paket</span>
+              <small>User dan sistem</small>
+            </button>
+          </div>
+        </section>
+
+        <footer class="app-footer">
+          <p>dev By <span>Colpad</span></p>
+        </footer>
+      </div>
+
+      <!-- BAGIAN 2: PAKET (PACKAGE LIST) -->
+      <div id="page-packages" class="page-section">
+        <section class="panel packages-panel">
+          <div class="panel-heading wrap">
+            <div>
+              <h2>Daftar Paket</h2>
+              <p id="packageSummary">-</p>
+            </div>
+            <div class="package-actions">
+              <button id="bulkOnBtn" class="tool-button" type="button">Pilih scope</button>
+              <button id="bulkOffBtn" class="tool-button quiet" type="button">Kosongkan scope</button>
+            </div>
+          </div>
+
+          <div class="package-toolbar">
+            <div class="tabs" role="tablist" aria-label="Scope paket">
+              <button class="tab-button active" type="button" data-scope="user">User</button>
+              <button class="tab-button" type="button" data-scope="system">Sistem</button>
+              <button class="tab-button" type="button" data-scope="all">Semua</button>
+            </div>
+            <label class="search-field">
+              <span>Cari Aplikasi</span>
+              <input id="searchInput" type="search" autocomplete="off" spellcheck="false" placeholder="Ketik nama paket...">
+            </label>
+          </div>
+
+          <div id="packageList" class="package-list" aria-live="polite"></div>
+        </section>
+      </div>
+
+      <!-- BAGIAN 3: PENGATURAN -->
+      <div id="page-settings" class="page-section">
+        <section class="panel settings-panel">
+          <div class="panel-heading">
+            <div>
+              <h2>Parameter</h2>
+              <p>Pengaturan daemon</p>
+            </div>
+            <button id="saveSettingsBtn" class="primary-button" type="button">Simpan</button>
+          </div>
+          <div class="settings-grid">
+            <label class="field">
+              <span>Delay clean (detik)</span>
+              <input id="cleanDelayInput" type="number" min="5" max="3600" step="1">
+            </label>
+            <label class="field">
+              <span>Scan interval (detik)</span>
+              <input id="scanIntervalInput" type="number" min="3" max="300" step="1">
+            </label>
+            <label class="field">
+              <span>Refresh target (detik)</span>
+              <input id="targetRefreshInput" type="number" min="10" max="3600" step="1">
+            </label>
+            <label class="switch-row option">
+              <input id="codeCacheToggle" type="checkbox">
+              <span>Code cache</span>
+            </label>
+            <label class="switch-row option">
+              <input id="externalCacheToggle" type="checkbox">
+              <span>External cache</span>
+            </label>
+          </div>
+        </section>
+      </div>
+
+      <!-- BAGIAN 4: LOG -->
+      <div id="page-logs" class="page-section">
+        <section class="panel log-panel">
+          <div class="panel-heading">
+            <div>
+              <h2>Log Monitor</h2>
+              <p>Tail daemon secara real-time</p>
+            </div>
+            <div class="top-actions">
+              <button id="refreshLogBtn" class="tool-button" type="button">Refresh</button>
+              <button id="clearLogBtn" class="tool-button quiet" type="button">Clear</button>
+            </div>
+          </div>
+          <pre id="logBox" class="log-box">Belum ada log.</pre>
+        </section>
+      </div>
+    </main>
+
+    <!-- NAVIGASI BAWAH -->
+    <nav class="bottom-nav">
+      <button class="nav-item active" data-target="page-dashboard">Dashboard</button>
+      <button class="nav-item" data-target="page-packages">Paket</button>
+      <button class="nav-item" data-target="page-settings">Setelan</button>
+      <button class="nav-item" data-target="page-logs">Log</button>
+    </nav>
+
+    <div id="toastBox" class="toast-box" role="status" aria-live="polite"></div>
+
+    <!-- Script Utama -->
+    <script type="module" src="./app.js"></script>
+    
+    <!-- Script untuk Navigasi Tab -->
+    <script>
+      document.addEventListener("DOMContentLoaded", () => {
+        const navItems = document.querySelectorAll(".nav-item");
+        const pages = document.querySelectorAll(".page-section");
+
+        navItems.forEach(item => {
+          item.addEventListener("click", () => {
+            // Hapus status active dari semua tombol nav
+            navItems.forEach(nav => nav.classList.remove("active"));
+            // Sembunyikan semua halaman
+            pages.forEach(page => page.classList.remove("active"));
+            
+            // Tambahkan status active ke tombol dan halaman yang dipilih
+            item.classList.add("active");
+            document.getElementById(item.dataset.target).classList.add("active");
+          });
+        });
+      });
+    </script>
+  </body>
+</html>
